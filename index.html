@@ -9,14 +9,18 @@
 <meta name="theme-color" content="#0a0a0a" />
 <link rel="apple-touch-icon" href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 180'><rect width='180' height='180' rx='40' fill='%230a0a0a'/><text x='50%25' y='54%25' font-family='sans-serif' font-size='72' font-weight='900' fill='%23d4ff00' text-anchor='middle' dominant-baseline='middle'>鍛</text></svg>" />
 <title>鍛錬 / Training Log</title>
-<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/prop-types@15.8.1/prop-types.min.js"></script>
 <script crossorigin src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
-<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.19/babel.min.js"></script>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body, #root { background: #0a0a0a; margin: 0; padding: 0; min-height: 100vh; }
-  body { overscroll-behavior-y: none; }
+  body { overscroll-behavior-y: none; -webkit-text-size-adjust: 100%; overflow-x: hidden; }
+  input, textarea, button { font-size: 16px; min-width: 0; }
+  input[type=date] { -webkit-appearance: none; appearance: none; display: block; min-height: 46px; }
+  input[type=date]::-webkit-date-and-time-value { text-align: left; }
 </style>
 </head>
 <body>
@@ -45,7 +49,8 @@ const display = { fontFamily: "'Oswald', -apple-system, sans-serif", letterSpaci
 const num = { fontFamily: "'Archivo Black', Impact, sans-serif" };
 const mono = { fontFamily: "'JetBrains Mono', Menlo, monospace" };
 
-const todayISO = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
+const localISO = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const todayISO = () => localISO(new Date());
 const fmtDate = (iso) => { const [y, m, d] = iso.split("-"); const days = ["日","月","火","水","木","金","土"]; const dt = new Date(`${iso}T00:00:00`); return { m: parseInt(m), d: parseInt(d), y, wd: days[dt.getDay()] }; };
 const totalVolume = (ex) => ex.sets.reduce((s, x) => s + (x.weight || 0) * (x.reps || 0), 0);
 
@@ -132,7 +137,7 @@ function Header({ workouts }) {
     const dates = new Set(workouts.map((w) => w.date));
     let s = 0; let d = new Date();
     while (true) {
-      const iso = d.toISOString().slice(0, 10);
+      const iso = localISO(d);
       if (dates.has(iso)) { s++; d.setDate(d.getDate() - 1); }
       else { if (s === 0 && iso === todayISO()) { d.setDate(d.getDate() - 1); continue; } break; }
     }
@@ -198,12 +203,12 @@ function RecordView({ onSave, showToast }) {
             <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
               <div style={{ ...num, fontSize: 18, color: C.accent, minWidth: 28 }}>{String(i + 1).padStart(2, "0")}</div>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <input placeholder="種目名" value={ex.name} onChange={(e) => update(i, "name", e.target.value)} style={{ ...inputStyle, margin: 0, padding: "8px 12px", fontSize: 15, fontWeight: 500 }} />
+                <input placeholder="種目名" value={ex.name} onChange={(e) => update(i, "name", e.target.value)} style={{ ...inputStyle, margin: 0, padding: "8px 12px", fontSize: 16, fontWeight: 500 }} />
                 <div style={{ ...display, display: "inline-block", marginTop: 6, padding: "2px 8px", background: `${cat.color}22`, color: cat.color, fontSize: 9, letterSpacing: "0.15em", fontWeight: 700, borderRadius: 4 }}>{cat.code}</div>
               </div>
               <button onClick={() => rmEx(i)} style={iconBtn}>×</button>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "32px 1fr 1fr 32px", gap: 8, alignItems: "center" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "32px minmax(0,1fr) minmax(0,1fr) 32px", gap: 8, alignItems: "center" }}>
               <div style={{ ...display, fontSize: 10, color: C.muted, letterSpacing: "0.15em" }}>SET</div>
               <div style={{ ...display, fontSize: 10, color: C.muted, letterSpacing: "0.15em" }}>KG</div>
               <div style={{ ...display, fontSize: 10, color: C.muted, letterSpacing: "0.15em" }}>REPS</div>
@@ -267,11 +272,11 @@ function ExercisePicker({ open, onClose, onSelect }) {
               <button onClick={handleCustom} disabled={!customName.trim()} style={{ ...display, width: "100%", padding: 14, marginTop: 12, background: customName.trim() ? C.accent : C.surface, color: customName.trim() ? C.bg : C.muted, border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, letterSpacing: "0.2em", cursor: customName.trim() ? "pointer" : "not-allowed" }}>追加</button>
             </div>
           ) : (
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0,1fr))", gap: 8 }}>
               {cat.items.map((name) => (
                 <button key={name} onClick={() => onSelect(name, category)} style={{ ...jp, padding: "16px 12px", background: C.surface, color: C.text, border: `1px solid ${C.border}`, borderRadius: 12, fontSize: 13, fontWeight: 500, cursor: "pointer", textAlign: "left", lineHeight: 1.4, display: "flex", alignItems: "center", gap: 10, minHeight: 56 }}>
                   <div style={{ width: 4, alignSelf: "stretch", background: cat.color, borderRadius: 2, flexShrink: 0 }} />
-                  <span style={{ flex: 1 }}>{name}</span>
+                  <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>{name}</span>
                 </button>
               ))}
             </div>
@@ -298,7 +303,7 @@ function HistoryView({ workouts, onDelete }) {
 
   return (
     <div className="anim-in">
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 20 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0,1fr))", gap: 10, marginBottom: 20 }}>
         <Stat label="SESSIONS" value={totalSessions} />
         <Stat label="TOTAL VOLUME" value={`${Math.round(totalVol).toLocaleString()}`} suffix="kg" />
       </div>
@@ -326,9 +331,9 @@ function HistoryView({ workouts, onDelete }) {
                   return (
                     <div key={i} style={{ padding: "12px 0", borderBottom: i < w.exercises.length - 1 ? `1px solid ${C.border}` : "none" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
-                        <div style={{ width: 3, height: 16, background: cat.color, borderRadius: 2 }} />
-                        <div style={{ ...jp, fontSize: 14, fontWeight: 700 }}>{ex.name}</div>
-                        <div style={{ ...display, padding: "1px 6px", background: `${cat.color}22`, color: cat.color, fontSize: 9, letterSpacing: "0.1em", fontWeight: 700, borderRadius: 3 }}>{cat.code}</div>
+                        <div style={{ width: 3, height: 16, background: cat.color, borderRadius: 2, flexShrink: 0 }} />
+                        <div style={{ ...jp, fontSize: 14, fontWeight: 700, minWidth: 0, overflowWrap: "anywhere" }}>{ex.name}</div>
+                        <div style={{ ...display, padding: "1px 6px", background: `${cat.color}22`, color: cat.color, fontSize: 9, letterSpacing: "0.1em", fontWeight: 700, borderRadius: 3, flexShrink: 0 }}>{cat.code}</div>
                       </div>
                       {ex.sets.map((s, j) => (
                         <div key={j} style={{ ...mono, fontSize: 13, color: C.muted, display: "flex", gap: 16 }}>
@@ -369,15 +374,6 @@ function ProgressView({ workouts }) {
     if (selected && !exerciseNames.includes(selected)) setSelected(exerciseNames[0] || null);
   }, [exerciseNames, selected]);
 
-  if (!workouts.length) {
-    return (
-      <div style={{ padding: "80px 20px", textAlign: "center", color: C.muted }} className="anim-in">
-        <div style={{ ...display, fontSize: 48, color: C.border, marginBottom: 12 }}>📈</div>
-        <div>記録が増えるとグラフが表示されます</div>
-      </div>
-    );
-  }
-
   const data = useMemo(() => {
     if (!selected) return [];
     const points = [];
@@ -405,6 +401,15 @@ function ProgressView({ workouts }) {
     return { latest: vals[vals.length - 1], best: Math.max(...vals), delta: vals.length > 1 ? vals[vals.length - 1] - vals[0] : 0 };
   }, [data, m.key]);
 
+  if (!workouts.length) {
+    return (
+      <div style={{ padding: "80px 20px", textAlign: "center", color: C.muted }} className="anim-in">
+        <div style={{ ...display, fontSize: 48, color: C.border, marginBottom: 12 }}>📈</div>
+        <div>記録が増えるとグラフが表示されます</div>
+      </div>
+    );
+  }
+
   return (
     <div className="anim-in">
       <Label>種目</Label>
@@ -421,12 +426,12 @@ function ProgressView({ workouts }) {
         {Object.entries(metricInfo).map(([k, v]) => {
           const active = metric === k;
           return (
-            <button key={k} onClick={() => setMetric(k)} style={{ ...display, flex: 1, padding: "8px 4px", background: active ? C.bg : "transparent", color: active ? C.accent : C.muted, border: "none", borderRadius: 7, fontSize: 11, fontWeight: 700, letterSpacing: "0.1em", cursor: "pointer" }}>{v.label}</button>
+            <button key={k} onClick={() => setMetric(k)} style={{ ...display, flex: 1, padding: "8px 4px", background: active ? C.bg : "transparent", color: active ? C.accent : C.muted, border: "none", borderRadius: 7, fontSize: 11, fontWeight: 700, letterSpacing: "0.05em", cursor: "pointer", whiteSpace: "nowrap" }}>{v.label}</button>
           );
         })}
       </div>
       {stats && (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, marginTop: 16 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0,1fr))", gap: 8, marginTop: 16 }}>
           <Stat label="LATEST" value={stats.latest} suffix={m.unit} />
           <Stat label="BEST" value={stats.best} suffix={m.unit} />
           <Stat label="CHANGE" value={(stats.delta >= 0 ? "+" : "") + Math.round(stats.delta * 10) / 10} suffix={m.unit} />
@@ -565,7 +570,7 @@ function TabBar({ tab, setTab }) {
       {tabs.map((t) => {
         const active = tab === t.id;
         return (
-          <button key={t.id} onClick={() => setTab(t.id)} style={{ background: "transparent", border: "none", color: active ? C.accent : C.muted, padding: "6px 10px", cursor: "pointer", textAlign: "center", flex: 1 }}>
+          <button key={t.id} onClick={() => setTab(t.id)} style={{ background: "transparent", border: "none", color: active ? C.accent : C.muted, padding: "6px 4px", cursor: "pointer", textAlign: "center", flex: 1, minWidth: 0 }}>
             <div style={{ ...display, fontSize: 10, letterSpacing: "0.2em", fontWeight: 700 }}>{t.code}</div>
             <div style={{ ...jp, fontSize: 12, fontWeight: 500, marginTop: 2 }}>{t.label}</div>
           </button>
@@ -581,9 +586,9 @@ function Label({ children, style }) {
 
 function Stat({ label, value, suffix }) {
   return (
-    <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 14 }}>
-      <div style={{ ...display, fontSize: 9, color: C.muted, letterSpacing: "0.2em" }}>{label}</div>
-      <div style={{ ...num, fontSize: 26, color: C.text, lineHeight: 1.1, marginTop: 6 }}>
+    <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 12, minWidth: 0, overflow: "hidden" }}>
+      <div style={{ ...display, fontSize: 9, color: C.muted, letterSpacing: "0.2em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{label}</div>
+      <div style={{ ...num, fontSize: "clamp(16px, 5.5vw, 26px)", color: C.text, lineHeight: 1.15, marginTop: 6, overflowWrap: "anywhere" }}>
         {value}
         {suffix && <span style={{ ...display, fontSize: 12, color: C.muted, marginLeft: 4, fontWeight: 500 }}>{suffix}</span>}
       </div>
@@ -591,8 +596,8 @@ function Stat({ label, value, suffix }) {
   );
 }
 
-const inputStyle = { fontFamily: "'Noto Sans JP', -apple-system, sans-serif", width: "100%", padding: "12px 14px", background: C.surface, border: `1px solid ${C.border}`, color: C.text, borderRadius: 10, fontSize: 15, outline: "none", boxSizing: "border-box" };
-const cellStyle = { fontFamily: "'Archivo Black', Impact, sans-serif", width: "100%", padding: "10px 12px", background: C.bg, border: `1px solid ${C.border}`, color: C.text, borderRadius: 8, fontSize: 17, outline: "none", textAlign: "center", boxSizing: "border-box" };
+const inputStyle = { fontFamily: "'Noto Sans JP', -apple-system, sans-serif", width: "100%", padding: "12px 14px", background: C.surface, border: `1px solid ${C.border}`, color: C.text, borderRadius: 10, fontSize: 16, outline: "none", boxSizing: "border-box" };
+const cellStyle = { fontFamily: "'Archivo Black', Impact, sans-serif", width: "100%", padding: "10px 6px", background: C.bg, border: `1px solid ${C.border}`, color: C.text, borderRadius: 8, fontSize: 17, outline: "none", textAlign: "center", boxSizing: "border-box" };
 const iconBtn = { background: "transparent", border: `1px solid ${C.border}`, color: C.muted, width: 32, height: 32, borderRadius: 8, fontSize: 16, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 };
 
 ReactDOM.createRoot(document.getElementById("root")).render(<App />);
