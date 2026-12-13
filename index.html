@@ -9,24 +9,365 @@
 <meta name="theme-color" content="#0a0a0a" />
 <link rel="apple-touch-icon" href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 180'><rect width='180' height='180' rx='40' fill='%230a0a0a'/><text x='50%25' y='54%25' font-family='sans-serif' font-size='72' font-weight='900' fill='%23d4ff00' text-anchor='middle' dominant-baseline='middle'>鍛</text></svg>" />
 <title>鍛錬 / Training Log</title>
-<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/prop-types@15.8.1/prop-types.min.js"></script>
 <script crossorigin src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
-<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.19/babel.min.js"></script>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body, #root { background: #0a0a0a; margin: 0; padding: 0; min-height: 100vh; }
-  body { overscroll-behavior-y: none; }
+  body { overscroll-behavior-y: none; -webkit-text-size-adjust: 100%; overflow-x: hidden; }
+  input, textarea, button { font-size: 16px; min-width: 0; }
+  input[type=date] { -webkit-appearance: none; appearance: none; display: block; min-height: 46px; }
+  input[type=date]::-webkit-date-and-time-value { text-align: left; }
 </style>
 </head>
 <body>
 <div id="root"></div>
 
+<!--
+  データ保存モジュール（Babel/React に依存しない素の JS）。
+  アプリ本体の読み込みに失敗しても、緊急書き出し画面からこのモジュールでデータを取り出せる。
+  互換性のため、本データのキーと形式（配列）は workouts:all_v1 のまま変更しない。
+-->
+<script>
+(function () {
+  var KEY = "workouts:all_v1";          // 本データ（配列）。変更禁止
+  var SNAP_KEY = "kintore:snapshots";   // 自動スナップショット
+  var CORRUPT_KEY = "kintore:corrupt";  // 読めなかった生データの退避先
+  var META_KEY = "kintore:meta";        // 最終バックアップ日時など
+  var DRAFT_KEY = "kintore:draft";      // 記録タブの入力途中データ
+  var MAX_SNAPS = 10;
+
+  function get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function set(k, v) { localStorage.setItem(k, v); }
+  function parse(raw) { try { return JSON.parse(raw); } catch (e) { return undefined; } }
+
+  // 記録を最低限の形に整える。不完全でも捨てずに残す
+  function normalize(list) {
+    return list.filter(function (w) { return w && typeof w === "object"; }).map(function (w, i) {
+      return Object.assign({}, w, {
+        id: w.id != null ? String(w.id) : "recovered-" + Date.now() + "-" + i,
+        date: typeof w.date === "string" ? w.date : (w.createdAt ? String(w.createdAt).slice(0, 10) : "1970-01-01"),
+        exercises: Array.isArray(w.exercises) ? w.exercises.map(function (e) {
+          return Object.assign({}, e, { name: String((e && e.name) || "不明な種目"), sets: Array.isArray(e && e.sets) ? e.sets : [] });
+        }) : [],
+      });
+    });
+  }
+  function sortDesc(list) { return list.slice().sort(function (a, b) { return String(b.date).localeCompare(String(a.date)); }); }
+
+  function snapshots() { var s = parse(get(SNAP_KEY)); return Array.isArray(s) ? s : []; }
+  function writeSnapshots(list) {
+    // 容量不足なら古いものから削って再試行
+    while (list.length) {
+      try { set(SNAP_KEY, JSON.stringify(list)); return; } catch (e) { list = list.slice(1); }
+    }
+    try { localStorage.removeItem(SNAP_KEY); } catch (e) {}
+  }
+  function pushSnapshot(raw, reason) {
+    var data = parse(raw);
+    if (!Array.isArray(data) || data.length === 0) return;
+    var list = snapshots();
+    var last = list[list.length - 1];
+    if (last && JSON.stringify(last.data) === raw) return; // 同一内容は重複させない
+    list.push({ at: new Date().toISOString(), reason: reason || "auto", count: data.length, data: data });
+    writeSnapshots(list.slice(-MAX_SNAPS));
+  }
+
+  // 読み込み。壊れていても上書きせず、生データを退避してスナップショットから復旧を試みる
+  function load() {
+    var raw = get(KEY);
+    if (raw === null) {
+      var snaps = snapshots();
+      if (snaps.length) {
+        var latest = snaps[snaps.length - 1];
+        try { set(KEY, JSON.stringify(latest.data)); } catch (e) {}
+        return { data: sortDesc(normalize(latest.data)), recovered: "snapshot", recoveredAt: latest.at };
+      }
+      return { data: [] };
+    }
+    var data = parse(raw);
+    if (Array.isArray(data)) return { data: sortDesc(normalize(data)) };
+    // 配列以外 or JSON として読めない
+    try { if (get(CORRUPT_KEY) === null) set(CORRUPT_KEY, JSON.stringify({ at: new Date().toISOString(), raw: raw })); } catch (e) {}
+    var s = snapshots();
+    if (s.length) {
+      var l = s[s.length - 1];
+      try { set(KEY, JSON.stringify(l.data)); } catch (e) {}
+      return { data: sortDesc(normalize(l.data)), recovered: "snapshot", recoveredAt: l.at, corrupt: true };
+    }
+    return { data: [], corrupt: true };
+  }
+
+  // 保存。直前の状態をスナップショットに残し、最新のストレージ内容に対して updater を適用する
+  function update(updater, reason) {
+    var cur = load().data;
+    var next = sortDesc(normalize(updater(cur)));
+    var prevRaw = get(KEY);
+    if (prevRaw !== null) pushSnapshot(prevRaw, reason);
+    var json = JSON.stringify(next);
+    try { set(KEY, json); }
+    catch (e) {
+      // 容量不足: スナップショットを減らして再試行
+      var sn = snapshots();
+      while (sn.length > 1) { sn = sn.slice(1); writeSnapshots(sn); try { set(KEY, json); break; } catch (e2) {} }
+      if (get(KEY) !== json) throw e;
+    }
+    if (get(KEY) !== json) throw new Error("verify failed");
+    trackDeletes(cur, next);
+    if (reason !== "sync") Sync.markDirty();
+    return next;
+  }
+
+  function restoreSnapshot(at) {
+    var snap = snapshots().find(function (s) { return s.at === at; });
+    if (!snap) throw new Error("snapshot not found");
+    return update(function () { return snap.data; }, "before-restore");
+  }
+
+  function meta() { var m = parse(get(META_KEY)); return m && typeof m === "object" ? m : {}; }
+  function setMeta(patch) { try { set(META_KEY, JSON.stringify(Object.assign(meta(), patch))); } catch (e) {} }
+
+  // 全部入りのバックアップ（緊急書き出しでも使う）
+  function exportAll() {
+    var raw = get(KEY);
+    var data = parse(raw);
+    var out = { app: "kintore", exportedAt: new Date().toISOString(), workouts: Array.isArray(data) ? data : [] };
+    if (!Array.isArray(data) && raw !== null) out.unreadable = raw;
+    var c = get(CORRUPT_KEY); if (c) out.corrupt = parse(c) || c;
+    return out;
+  }
+
+  // iPhone では共有シート（ファイルに保存 / iCloud / AirDrop）、それ以外はダウンロード
+  function saveFile(content, filename, type) {
+    var blob = new Blob([content], { type: type });
+    try {
+      var file = new File([blob], filename, { type: type });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        return navigator.share({ files: [file], title: filename }).then(function () { return "shared"; });
+      }
+    } catch (e) {}
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+    return Promise.resolve("downloaded");
+  }
+
+  function requestPersist() {
+    if (!navigator.storage || !navigator.storage.persist) return Promise.resolve(null);
+    return navigator.storage.persisted().then(function (p) { return p || navigator.storage.persist(); }).catch(function () { return null; });
+  }
+
+
+  // ---------- GitHub Gist 自動同期 ----------
+  var SYNC_KEY = "kintore:sync";        // { token, gistId, login, lastSyncAt, lastRemoteAt, lastError, dirty, deleted: [] }
+  var GIST_FILE = "kintore-workouts.json";
+  var API = "https://api.github.com";
+  var MAX_TOMBSTONES = 5000;
+
+  function syncCfg() { var c = parse(get(SYNC_KEY)); return c && typeof c === "object" ? c : {}; }
+  function setSyncCfg(patch) { var c = Object.assign(syncCfg(), patch); try { set(SYNC_KEY, JSON.stringify(c)); } catch (e) {} return c; }
+
+  // 削除した記録の ID を控える（他端末との統合で復活させないため）
+  function trackDeletes(prev, next) {
+    var nextIds = {}; next.forEach(function (w) { nextIds[w.id] = 1; });
+    var c = syncCfg(); var del = Array.isArray(c.deleted) ? c.deleted : [];
+    var changed = false;
+    prev.forEach(function (w) { if (!nextIds[w.id] && del.indexOf(w.id) < 0) { del.push(w.id); changed = true; } });
+    var kept = del.filter(function (id) { return !nextIds[id]; }); // 復元で戻った ID は外す
+    if (kept.length !== del.length) changed = true;
+    if (changed) setSyncCfg({ deleted: kept.slice(-MAX_TOMBSTONES) });
+  }
+
+  var listeners = [];
+  function emit(type) { listeners.forEach(function (fn) { try { fn(type); } catch (e) {} }); }
+
+  function gh(path, token, opts) {
+    opts = opts || {};
+    return fetch(API + path, {
+      method: opts.method || "GET",
+      cache: "no-store",
+      headers: Object.assign({ "Accept": "application/vnd.github+json", "Authorization": "Bearer " + token, "X-GitHub-Api-Version": "2022-11-28" }, opts.body ? { "Content-Type": "application/json" } : {}),
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    }).then(function (res) {
+      if (res.status === 401) throw syncError("auth", "トークンが無効か期限切れです");
+      if (res.status === 403 || res.status === 429) throw syncError("limit", "GitHub に拒否されました（権限不足または回数制限）");
+      if (res.status === 404) throw syncError("notfound", "Gist が見つかりません");
+      if (!res.ok) throw syncError("http", "GitHub エラー (" + res.status + ")");
+      return res.status === 204 ? null : res.json();
+    }, function () { throw syncError("network", "オフラインのため同期待ち"); });
+  }
+  function syncError(code, msg) { var e = new Error(msg); e.code = code; return e; }
+
+  function readGistFile(gist) {
+    var f = gist && gist.files && gist.files[GIST_FILE];
+    if (!f) return Promise.resolve(null);
+    var p = f.truncated ? fetch(f.raw_url, { cache: "no-store" }).then(function (r) { return r.text(); }) : Promise.resolve(f.content);
+    return p.then(function (text) {
+      var d = parse(text);
+      if (Array.isArray(d)) return { workouts: d, deleted: [], updatedAt: null };
+      if (d && Array.isArray(d.workouts)) return { workouts: d.workouts, deleted: Array.isArray(d.deleted) ? d.deleted : [], updatedAt: d.updatedAt || null };
+      throw syncError("format", "Gist の内容を読み込めません");
+    });
+  }
+
+  function findGist(token) {
+    var page = 1;
+    function next() {
+      return gh("/gists?per_page=100&page=" + page, token).then(function (list) {
+        var hit = (list || []).find(function (g) { return g.files && g.files[GIST_FILE]; });
+        if (hit) return hit.id;
+        if (!list || list.length < 100 || page >= 10) return null;
+        page++; return next();
+      });
+    }
+    return next();
+  }
+
+  function payload(workouts, deleted) {
+    return JSON.stringify({ app: "kintore", format: 1, updatedAt: new Date().toISOString(), workouts: workouts, deleted: deleted });
+  }
+
+  // ローカルとリモートを ID 単位で統合（どちらかで削除済みの ID は除外）
+  function mergeData(local, remote, localDeleted) {
+    var deleted = {}; (localDeleted || []).concat(remote.deleted || []).forEach(function (id) { deleted[String(id)] = 1; });
+    var map = {}; var order = [];
+    normalize(remote.workouts).concat(local).forEach(function (w) { if (!map[w.id]) order.push(w.id); map[w.id] = w; }); // 同じ ID はローカル優先
+    var merged = order.filter(function (id) { return !deleted[id]; }).map(function (id) { return map[id]; });
+    return { workouts: sortDesc(merged), deleted: Object.keys(deleted).slice(-MAX_TOMBSTONES) };
+  }
+
+  var inFlight = null, again = false, timer = null;
+
+  function runSync() {
+    var c = syncCfg();
+    if (!c.token) return Promise.resolve({ skipped: true });
+    if (inFlight) { again = true; return inFlight; }
+    emit("sync-start");
+    var token = c.token;
+    var gistIdP = c.gistId ? Promise.resolve(c.gistId) : findGist(token);
+    inFlight = gistIdP.then(function (gistId) {
+      var getRemote = gistId
+        ? gh("/gists/" + gistId, token).then(readGistFile).catch(function (e) { if (e.code === "notfound") { setSyncCfg({ gistId: null }); return { missing: true }; } throw e; })
+        : Promise.resolve({ missing: true });
+      return getRemote.then(function (remote) {
+        var cfg = syncCfg();
+        var local = load().data;
+        var gid = remote && remote.missing ? null : gistId;
+        var merged = remote && !remote.missing ? mergeData(local, remote, cfg.deleted) : { workouts: local, deleted: cfg.deleted || [] };
+        var localChanged = JSON.stringify(merged.workouts) !== JSON.stringify(local);
+        if (localChanged) { update(function () { return merged.workouts; }, "sync"); emit("data"); }
+        setSyncCfg({ deleted: merged.deleted });
+        var remoteSame = remote && !remote.missing && JSON.stringify(sortDesc(normalize(remote.workouts))) === JSON.stringify(merged.workouts)
+          && JSON.stringify((remote.deleted || []).slice().sort()) === JSON.stringify(merged.deleted.slice().sort());
+        if (remoteSame) return { gistId: gid, updatedAt: remote.updatedAt };
+        var content = payload(merged.workouts, merged.deleted);
+        var files = {}; files[GIST_FILE] = { content: content };
+        var req = gid
+          ? gh("/gists/" + gid, token, { method: "PATCH", body: { files: files } })
+          : gh("/gists", token, { method: "POST", body: { description: "鍛錬 Training Log（自動同期データ・削除しないでください）", public: false, files: files } });
+        return req.then(function (g) { return { gistId: g.id, updatedAt: JSON.parse(content).updatedAt, pushed: true }; });
+      });
+    }).then(function (res) {
+      setSyncCfg({ gistId: res.gistId || syncCfg().gistId, lastSyncAt: new Date().toISOString(), lastError: null, dirty: false });
+      return res;
+    }, function (e) {
+      setSyncCfg({ lastError: e.message, lastErrorCode: e.code || "unknown", lastErrorAt: new Date().toISOString() });
+      throw e;
+    }).finally(function () {
+      inFlight = null; emit("sync-end");
+      if (again) { again = false; schedule(500); }
+    });
+    return inFlight;
+  }
+
+  function schedule(ms) {
+    if (!syncCfg().token) return;
+    clearTimeout(timer);
+    timer = setTimeout(function () { runSync().catch(function () {}); }, ms == null ? 1500 : ms);
+  }
+
+  var Sync = {
+    configured: function () { return !!syncCfg().token; },
+    status: function () { var c = syncCfg(); return { configured: !!c.token, login: c.login || null, gistId: c.gistId || null, lastSyncAt: c.lastSyncAt || null, lastError: c.lastError || null, lastErrorCode: c.lastErrorCode || null, dirty: !!c.dirty, syncing: !!inFlight }; },
+    markDirty: function () { if (!syncCfg().token) return; setSyncCfg({ dirty: true }); emit("dirty"); schedule(); },
+    // トークンを検証して接続。既存の Gist があれば取り込み、なければ作成する
+    connect: function (token) {
+      token = String(token || "").trim();
+      if (!token) return Promise.reject(syncError("input", "トークンを入力してください"));
+      return gh("/user", token).then(function (u) {
+        return findGist(token).then(function (gistId) {
+          setSyncCfg({ token: token, login: u.login, gistId: gistId, lastError: null, dirty: true });
+          return runSync();
+        });
+      });
+    },
+    disconnect: function () { var c = syncCfg(); try { localStorage.removeItem(SYNC_KEY); } catch (e) {} if (c.deleted) setSyncCfg({ deleted: c.deleted }); emit("sync-end"); },
+    now: function () { return runSync(); },
+    subscribe: function (fn) { listeners.push(fn); return function () { listeners = listeners.filter(function (f) { return f !== fn; }); }; },
+    gistUrl: function () { var c = syncCfg(); return c.gistId ? "https://gist.github.com/" + (c.login ? c.login + "/" : "") + c.gistId : null; },
+    _merge: mergeData,
+  };
+
+  // 起動時・アプリに戻ったとき・オンライン復帰時に同期
+  window.addEventListener("online", function () { schedule(300); });
+  document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") schedule(300); });
+
+  window.KintoreStore = {
+    sync: Sync,
+    KEY: KEY, load: load, update: update, snapshots: snapshots, restoreSnapshot: restoreSnapshot,
+    meta: meta, setMeta: setMeta, exportAll: exportAll, saveFile: saveFile, requestPersist: requestPersist,
+    corrupt: function () { return parse(get(CORRUPT_KEY)) || null; },
+    clearCorrupt: function () { try { localStorage.removeItem(CORRUPT_KEY); } catch (e) {} },
+    draft: { get: function () { return parse(get(DRAFT_KEY)) || null; }, set: function (d) { try { set(DRAFT_KEY, JSON.stringify(d)); } catch (e) {} }, clear: function () { try { localStorage.removeItem(DRAFT_KEY); } catch (e) {} } },
+  };
+})();
+</script>
+
+<!-- 緊急書き出し: アプリ本体が起動できない（CDN 障害など）場合にデータを取り出せる画面を出す -->
+<script>
+(function () {
+  var shown = false;
+  function fallback(reason) {
+    if (shown || window.__kintoreMounted) return; shown = true;
+    var root = document.getElementById("root");
+    var json = JSON.stringify(window.KintoreStore.exportAll(), null, 2);
+    var count = window.KintoreStore.exportAll().workouts.length;
+    root.innerHTML =
+      '<div style="font-family:-apple-system,sans-serif;color:#fafafa;padding:calc(24px + env(safe-area-inset-top)) 20px 40px;max-width:560px;margin:0 auto">' +
+      '<div style="color:#d4ff00;font-weight:700;letter-spacing:.2em;font-size:11px">TRAINING LOG</div>' +
+      '<h1 style="margin:4px 0 16px;font-size:24px">アプリを起動できませんでした</h1>' +
+      '<p style="color:#aaa;font-size:14px;line-height:1.7">通信状態を確認して再読み込みしてください。記録データ（' + count + '件）は端末内に残っています。念のため下のボタンから書き出せます。</p>' +
+      '<button id="k-reload" style="width:100%;padding:14px;margin-top:8px;background:#d4ff00;color:#0a0a0a;border:none;border-radius:12px;font-size:16px;font-weight:700">再読み込み</button>' +
+      '<button id="k-export" style="width:100%;padding:14px;margin-top:10px;background:transparent;color:#fafafa;border:1px solid #333;border-radius:12px;font-size:16px;font-weight:700">データを書き出す (JSON)</button>' +
+      '<p style="color:#888;font-size:12px;margin-top:20px">書き出せない場合は、下の内容をすべて選択してメモ等にコピーしてください。</p>' +
+      '<textarea readonly style="width:100%;height:200px;background:#141414;color:#ccc;border:1px solid #262626;border-radius:10px;padding:10px;font-family:Menlo,monospace;font-size:12px"></textarea>' +
+      '<p style="color:#555;font-size:11px;margin-top:12px">' + String(reason || "").replace(/[<>&]/g, "") + '</p></div>';
+    root.querySelector("textarea").value = json;
+    document.getElementById("k-reload").onclick = function () { location.reload(); };
+    document.getElementById("k-export").onclick = function () {
+      window.KintoreStore.saveFile(json, "workouts_emergency_" + new Date().toISOString().slice(0, 10) + ".json", "application/json").catch(function () {});
+    };
+  }
+  window.__kintoreFallback = fallback;
+  if (typeof React === "undefined" || typeof ReactDOM === "undefined" || typeof Recharts === "undefined" || typeof Babel === "undefined") {
+    document.addEventListener("DOMContentLoaded", function () { setTimeout(function () { fallback("ライブラリの読み込みに失敗"); }, 0); });
+  }
+  window.addEventListener("error", function (e) { setTimeout(function () { fallback(e && e.message); }, 1500); });
+  setTimeout(function () { fallback("起動タイムアウト"); }, 15000);
+})();
+</script>
+
 <script type="text/babel" data-presets="react">
 const { useState, useEffect, useMemo } = React;
 const { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } = Recharts;
 
-const STORAGE_KEY = "workouts:all_v1";
+const Store = window.KintoreStore;
+const BACKUP_REMIND_DAYS = 7;
+const daysSince = (iso) => iso ? Math.floor((Date.now() - new Date(iso).getTime()) / 86400000) : null;
 
 // ---------- Exercise Library ----------
 const EXERCISE_LIBRARY = {
@@ -45,7 +386,8 @@ const display = { fontFamily: "'Oswald', -apple-system, sans-serif", letterSpaci
 const num = { fontFamily: "'Archivo Black', Impact, sans-serif" };
 const mono = { fontFamily: "'JetBrains Mono', Menlo, monospace" };
 
-const todayISO = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
+const localISO = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const todayISO = () => localISO(new Date());
 const fmtDate = (iso) => { const [y, m, d] = iso.split("-"); const days = ["日","月","火","水","木","金","土"]; const dt = new Date(`${iso}T00:00:00`); return { m: parseInt(m), d: parseInt(d), y, wd: days[dt.getDay()] }; };
 const totalVolume = (ex) => ex.sets.reduce((s, x) => s + (x.weight || 0) * (x.reps || 0), 0);
 
@@ -66,57 +408,104 @@ function App() {
   const [workouts, setWorkouts] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [toast, setToast] = useState(null);
+  const [meta, setMetaState] = useState(Store.meta());
+  const [persisted, setPersisted] = useState(null);
+  const [corrupt, setCorrupt] = useState(Store.corrupt());
+  const [sync, setSync] = useState(Store.sync.status());
+
+  const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(null), 2800); };
 
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) setWorkouts(JSON.parse(raw));
-    } catch (e) { console.error(e); }
+    window.__kintoreMounted = true;
+    const res = Store.load();
+    setWorkouts(res.data);
+    setCorrupt(Store.corrupt());
     setLoaded(true);
+    if (res.recovered) showToast(`データを自動復旧しました（${new Date(res.recoveredAt).toLocaleString("ja-JP")} の状態）`);
+    else if (res.corrupt) showToast("保存データを読み込めませんでした。「連携」タブで退避データを書き出せます");
+    Store.requestPersist().then(setPersisted);
+    // 他のタブ・ウィンドウでの変更を反映（古い状態で上書きしないため）
+    const onStorage = (e) => { if (e.key === Store.KEY || e.key === null) setWorkouts(Store.load().data); };
+    window.addEventListener("storage", onStorage);
+    // クラウド同期：他端末の変更を取り込んだら画面に反映
+    const unsub = Store.sync.subscribe((type) => {
+      if (type === "data") setWorkouts(Store.load().data);
+      setSync(Store.sync.status());
+    });
+    if (Store.sync.configured()) Store.sync.now().catch(() => {});
+    return () => { window.removeEventListener("storage", onStorage); unsub(); };
   }, []);
 
-  const persist = (data) => {
-    setWorkouts(data);
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); }
-    catch (e) { showToast("保存に失敗しました"); }
+  // 常にストレージの最新内容に対して変更を適用する
+  const persist = (updater, reason) => {
+    try { const next = Store.update(updater, reason); setWorkouts(next); return true; }
+    catch (e) { console.error(e); showToast("保存に失敗しました。「連携」タブからバックアップを取ってください"); return false; }
   };
 
-  const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(null), 2400); };
+  const markBackedUp = () => { Store.setMeta({ lastBackupAt: new Date().toISOString() }); setMetaState(Store.meta()); };
 
   const addWorkout = (w) => {
-    const next = [w, ...workouts].sort((a, b) => b.date.localeCompare(a.date));
-    persist(next);
+    if (!persist((cur) => [w, ...cur.filter((x) => x.id !== w.id)], "add")) return false;
     setTab("history");
     showToast("記録を保存しました");
+    return true;
   };
 
   const removeWorkout = (id) => {
-    persist(workouts.filter((w) => w.id !== id));
-    showToast("記録を削除しました");
+    if (persist((cur) => cur.filter((w) => w.id !== id), "delete")) showToast("記録を削除しました（「連携」タブから元に戻せます）");
   };
 
   const importJson = (data) => {
-    if (!Array.isArray(data)) { showToast("不正なファイル形式"); return; }
-    const merged = [...workouts];
-    const existingIds = new Set(workouts.map(w => w.id));
+    // 旧形式（配列）と新形式（{ workouts: [...] }）の両方に対応
+    const list = Array.isArray(data) ? data : (data && Array.isArray(data.workouts) ? data.workouts : null);
+    if (!list) { showToast("不正なファイル形式"); return; }
     let added = 0;
-    data.forEach(w => { if (w.id && !existingIds.has(w.id)) { merged.push(w); added++; } });
-    merged.sort((a, b) => b.date.localeCompare(a.date));
-    persist(merged);
-    showToast(`${added}件をインポート`);
+    const ok = persist((cur) => {
+      const ids = new Set(cur.map((w) => String(w.id)));
+      const merged = [...cur];
+      added = 0;
+      list.forEach((w) => { if (w && w.id != null && !ids.has(String(w.id))) { merged.push(w); ids.add(String(w.id)); added++; } });
+      return merged;
+    }, "import");
+    if (ok) showToast(`${added}件をインポート`);
   };
+
+  const restoreSnapshot = (at) => {
+    try { setWorkouts(Store.restoreSnapshot(at)); showToast("スナップショットから復元しました"); }
+    catch (e) { console.error(e); showToast("復元に失敗しました"); }
+  };
+
+  const backupAge = daysSince(meta.lastBackupAt);
+  const syncAge = daysSince(sync.lastSyncAt);
+  const syncHealthy = sync.configured && !sync.lastError && syncAge !== null && syncAge < BACKUP_REMIND_DAYS;
+  const needBackup = loaded && workouts.length > 0 && !syncHealthy && (backupAge === null || backupAge >= BACKUP_REMIND_DAYS);
+  const syncBroken = loaded && sync.configured && sync.lastError && sync.lastErrorCode !== "network";
 
   return (
     <div style={{ ...jp, background: C.bg, color: C.text, minHeight: "100vh", paddingBottom: 96, paddingTop: "env(safe-area-inset-top)" }}>
       <GlobalStyles />
       <Header workouts={workouts} />
       <main style={{ padding: "0 20px", maxWidth: 560, margin: "0 auto" }}>
+        {syncBroken && tab !== "sync" && (
+          <button onClick={() => setTab("sync")} style={{ ...jp, width: "100%", display: "flex", alignItems: "center", gap: 10, textAlign: "left", padding: "10px 14px", marginBottom: 8, background: `${C.danger}14`, border: `1px solid ${C.danger}66`, color: C.text, borderRadius: 10, fontSize: 13, cursor: "pointer" }}>
+            <span style={{ color: C.danger, fontWeight: 700, flexShrink: 0 }}>!</span>
+            <span style={{ flex: 1, minWidth: 0 }}>クラウド同期が止まっています：{sync.lastError}</span>
+            <span style={{ color: C.muted }}>›</span>
+          </button>
+        )}
+        {needBackup && tab !== "sync" && (
+          <button onClick={() => setTab("sync")} style={{ ...jp, width: "100%", display: "flex", alignItems: "center", gap: 10, textAlign: "left", padding: "10px 14px", marginBottom: 8, background: `${C.accent}14`, border: `1px solid ${C.accent}55`, color: C.text, borderRadius: 10, fontSize: 13, cursor: "pointer" }}>
+            <span style={{ color: C.accent, fontWeight: 700, flexShrink: 0 }}>!</span>
+            <span style={{ flex: 1, minWidth: 0 }}>{backupAge === null ? "まだバックアップがありません。" : `最後のバックアップから${backupAge}日経過。`}タップしてバックアップ</span>
+            <span style={{ color: C.muted }}>›</span>
+          </button>
+        )}
         {!loaded ? (
           <div style={{ ...jp, color: C.muted, padding: "48px 0", textAlign: "center" }}>読み込み中…</div>
         ) : tab === "record" ? <RecordView onSave={addWorkout} showToast={showToast} />
           : tab === "history" ? <HistoryView workouts={workouts} onDelete={removeWorkout} />
           : tab === "progress" ? <ProgressView workouts={workouts} />
-          : <SyncView workouts={workouts} showToast={showToast} onImport={importJson} />}
+          : <SyncView workouts={workouts} showToast={showToast} onImport={importJson} onBackedUp={markBackedUp} meta={meta} persisted={persisted} onRestore={restoreSnapshot} corrupt={corrupt} onClearCorrupt={() => { Store.clearCorrupt(); setCorrupt(null); }} sync={sync} setSync={setSync} onSyncData={() => setWorkouts(Store.load().data)} />}
       </main>
       <TabBar tab={tab} setTab={setTab} />
       {toast && (
@@ -132,7 +521,7 @@ function Header({ workouts }) {
     const dates = new Set(workouts.map((w) => w.date));
     let s = 0; let d = new Date();
     while (true) {
-      const iso = d.toISOString().slice(0, 10);
+      const iso = localISO(d);
       if (dates.has(iso)) { s++; d.setDate(d.getDate() - 1); }
       else { if (s === 0 && iso === todayISO()) { d.setDate(d.getDate() - 1); continue; } break; }
     }
@@ -156,10 +545,17 @@ function Header({ workouts }) {
 }
 
 function RecordView({ onSave, showToast }) {
-  const [date, setDate] = useState(todayISO());
-  const [exercises, setExercises] = useState([]);
-  const [notes, setNotes] = useState("");
+  // 入力途中の内容は下書きとして自動保存し、再読み込みやアプリ更新でも消えないようにする
+  const initialDraft = useMemo(() => Store.draft.get(), []);
+  const [date, setDate] = useState((initialDraft && initialDraft.date) || todayISO());
+  const [exercises, setExercises] = useState((initialDraft && Array.isArray(initialDraft.exercises)) ? initialDraft.exercises : []);
+  const [notes, setNotes] = useState((initialDraft && initialDraft.notes) || "");
   const [pickerOpen, setPickerOpen] = useState(false);
+
+  useEffect(() => {
+    if (exercises.length || notes.trim()) Store.draft.set({ date, exercises, notes, savedAt: new Date().toISOString() });
+    else Store.draft.clear();
+  }, [date, exercises, notes]);
 
   const update = (i, field, val) => { const n = [...exercises]; n[i] = { ...n[i], [field]: val }; setExercises(n); };
   const addExFromPicker = (name, category) => { setExercises((p) => [...p, { name, category, sets: [{ weight: "", reps: "" }] }]); setPickerOpen(false); };
@@ -175,12 +571,15 @@ function RecordView({ onSave, showToast }) {
       sets: e.sets.filter((s) => s.weight !== "" && s.reps !== "").map((s) => ({ weight: parseFloat(s.weight), reps: parseInt(s.reps) })),
     })).filter((e) => e.sets.length > 0);
     if (!cleaned.length) { showToast("種目と最低1セットを入力してください"); return; }
-    onSave({ id: Date.now().toString(), date, exercises: cleaned, notes: notes.trim(), createdAt: new Date().toISOString() });
-    setExercises([]); setNotes("");
+    const ok = onSave({ id: Date.now().toString(), date, exercises: cleaned, notes: notes.trim(), createdAt: new Date().toISOString() });
+    if (ok) { setExercises([]); setNotes(""); setDate(todayISO()); Store.draft.clear(); }
   };
 
   return (
     <div className="anim-in">
+      {initialDraft && initialDraft.savedAt && (exercises.length > 0 || notes) && (
+        <div style={{ ...jp, fontSize: 12, color: C.muted, marginTop: 4 }}>入力途中の内容を復元しました（自動保存）</div>
+      )}
       <Label>日付</Label>
       <input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={inputStyle} />
 
@@ -198,12 +597,12 @@ function RecordView({ onSave, showToast }) {
             <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
               <div style={{ ...num, fontSize: 18, color: C.accent, minWidth: 28 }}>{String(i + 1).padStart(2, "0")}</div>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <input placeholder="種目名" value={ex.name} onChange={(e) => update(i, "name", e.target.value)} style={{ ...inputStyle, margin: 0, padding: "8px 12px", fontSize: 15, fontWeight: 500 }} />
+                <input placeholder="種目名" value={ex.name} onChange={(e) => update(i, "name", e.target.value)} style={{ ...inputStyle, margin: 0, padding: "8px 12px", fontSize: 16, fontWeight: 500 }} />
                 <div style={{ ...display, display: "inline-block", marginTop: 6, padding: "2px 8px", background: `${cat.color}22`, color: cat.color, fontSize: 9, letterSpacing: "0.15em", fontWeight: 700, borderRadius: 4 }}>{cat.code}</div>
               </div>
               <button onClick={() => rmEx(i)} style={iconBtn}>×</button>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "32px 1fr 1fr 32px", gap: 8, alignItems: "center" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "32px minmax(0,1fr) minmax(0,1fr) 32px", gap: 8, alignItems: "center" }}>
               <div style={{ ...display, fontSize: 10, color: C.muted, letterSpacing: "0.15em" }}>SET</div>
               <div style={{ ...display, fontSize: 10, color: C.muted, letterSpacing: "0.15em" }}>KG</div>
               <div style={{ ...display, fontSize: 10, color: C.muted, letterSpacing: "0.15em" }}>REPS</div>
@@ -267,11 +666,11 @@ function ExercisePicker({ open, onClose, onSelect }) {
               <button onClick={handleCustom} disabled={!customName.trim()} style={{ ...display, width: "100%", padding: 14, marginTop: 12, background: customName.trim() ? C.accent : C.surface, color: customName.trim() ? C.bg : C.muted, border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, letterSpacing: "0.2em", cursor: customName.trim() ? "pointer" : "not-allowed" }}>追加</button>
             </div>
           ) : (
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0,1fr))", gap: 8 }}>
               {cat.items.map((name) => (
                 <button key={name} onClick={() => onSelect(name, category)} style={{ ...jp, padding: "16px 12px", background: C.surface, color: C.text, border: `1px solid ${C.border}`, borderRadius: 12, fontSize: 13, fontWeight: 500, cursor: "pointer", textAlign: "left", lineHeight: 1.4, display: "flex", alignItems: "center", gap: 10, minHeight: 56 }}>
                   <div style={{ width: 4, alignSelf: "stretch", background: cat.color, borderRadius: 2, flexShrink: 0 }} />
-                  <span style={{ flex: 1 }}>{name}</span>
+                  <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>{name}</span>
                 </button>
               ))}
             </div>
@@ -298,7 +697,7 @@ function HistoryView({ workouts, onDelete }) {
 
   return (
     <div className="anim-in">
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 20 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0,1fr))", gap: 10, marginBottom: 20 }}>
         <Stat label="SESSIONS" value={totalSessions} />
         <Stat label="TOTAL VOLUME" value={`${Math.round(totalVol).toLocaleString()}`} suffix="kg" />
       </div>
@@ -326,9 +725,9 @@ function HistoryView({ workouts, onDelete }) {
                   return (
                     <div key={i} style={{ padding: "12px 0", borderBottom: i < w.exercises.length - 1 ? `1px solid ${C.border}` : "none" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
-                        <div style={{ width: 3, height: 16, background: cat.color, borderRadius: 2 }} />
-                        <div style={{ ...jp, fontSize: 14, fontWeight: 700 }}>{ex.name}</div>
-                        <div style={{ ...display, padding: "1px 6px", background: `${cat.color}22`, color: cat.color, fontSize: 9, letterSpacing: "0.1em", fontWeight: 700, borderRadius: 3 }}>{cat.code}</div>
+                        <div style={{ width: 3, height: 16, background: cat.color, borderRadius: 2, flexShrink: 0 }} />
+                        <div style={{ ...jp, fontSize: 14, fontWeight: 700, minWidth: 0, overflowWrap: "anywhere" }}>{ex.name}</div>
+                        <div style={{ ...display, padding: "1px 6px", background: `${cat.color}22`, color: cat.color, fontSize: 9, letterSpacing: "0.1em", fontWeight: 700, borderRadius: 3, flexShrink: 0 }}>{cat.code}</div>
                       </div>
                       {ex.sets.map((s, j) => (
                         <div key={j} style={{ ...mono, fontSize: 13, color: C.muted, display: "flex", gap: 16 }}>
@@ -369,15 +768,6 @@ function ProgressView({ workouts }) {
     if (selected && !exerciseNames.includes(selected)) setSelected(exerciseNames[0] || null);
   }, [exerciseNames, selected]);
 
-  if (!workouts.length) {
-    return (
-      <div style={{ padding: "80px 20px", textAlign: "center", color: C.muted }} className="anim-in">
-        <div style={{ ...display, fontSize: 48, color: C.border, marginBottom: 12 }}>📈</div>
-        <div>記録が増えるとグラフが表示されます</div>
-      </div>
-    );
-  }
-
   const data = useMemo(() => {
     if (!selected) return [];
     const points = [];
@@ -405,6 +795,15 @@ function ProgressView({ workouts }) {
     return { latest: vals[vals.length - 1], best: Math.max(...vals), delta: vals.length > 1 ? vals[vals.length - 1] - vals[0] : 0 };
   }, [data, m.key]);
 
+  if (!workouts.length) {
+    return (
+      <div style={{ padding: "80px 20px", textAlign: "center", color: C.muted }} className="anim-in">
+        <div style={{ ...display, fontSize: 48, color: C.border, marginBottom: 12 }}>📈</div>
+        <div>記録が増えるとグラフが表示されます</div>
+      </div>
+    );
+  }
+
   return (
     <div className="anim-in">
       <Label>種目</Label>
@@ -421,12 +820,12 @@ function ProgressView({ workouts }) {
         {Object.entries(metricInfo).map(([k, v]) => {
           const active = metric === k;
           return (
-            <button key={k} onClick={() => setMetric(k)} style={{ ...display, flex: 1, padding: "8px 4px", background: active ? C.bg : "transparent", color: active ? C.accent : C.muted, border: "none", borderRadius: 7, fontSize: 11, fontWeight: 700, letterSpacing: "0.1em", cursor: "pointer" }}>{v.label}</button>
+            <button key={k} onClick={() => setMetric(k)} style={{ ...display, flex: 1, padding: "8px 4px", background: active ? C.bg : "transparent", color: active ? C.accent : C.muted, border: "none", borderRadius: 7, fontSize: 11, fontWeight: 700, letterSpacing: "0.05em", cursor: "pointer", whiteSpace: "nowrap" }}>{v.label}</button>
           );
         })}
       </div>
       {stats && (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, marginTop: 16 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0,1fr))", gap: 8, marginTop: 16 }}>
           <Stat label="LATEST" value={stats.latest} suffix={m.unit} />
           <Stat label="BEST" value={stats.best} suffix={m.unit} />
           <Stat label="CHANGE" value={(stats.delta >= 0 ? "+" : "") + Math.round(stats.delta * 10) / 10} suffix={m.unit} />
@@ -452,7 +851,9 @@ function ProgressView({ workouts }) {
   );
 }
 
-function SyncView({ workouts, showToast, onImport }) {
+function SyncView({ workouts, showToast, onImport, onBackedUp, meta, persisted, onRestore, corrupt, onClearCorrupt, sync, setSync, onSyncData }) {
+  const [snaps, setSnaps] = useState(() => Store.snapshots().slice().reverse());
+  useEffect(() => { setSnaps(Store.snapshots().slice().reverse()); }, [workouts]);
   const buildNotionMd = () => {
     if (!workouts.length) return "";
     return workouts.map((w) => {
@@ -488,22 +889,19 @@ function SyncView({ workouts, showToast, onImport }) {
       return ["BEGIN:VEVENT", `UID:${w.id}@kintore-log`, `DTSTAMP:${new Date().toISOString().replace(/[-:]/g, "").split(".")[0]}Z`, `DTSTART;VALUE=DATE:${d}`, `SUMMARY:${esc(summary)}`, `DESCRIPTION:${fullDesc}`, "END:VEVENT"].join("\r\n");
     });
     const ics = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Kintore//JP//EN", "CALSCALE:GREGORIAN", ...events, "END:VCALENDAR"].join("\r\n");
-    downloadFile(ics, `workouts_${todayISO()}.ics`, "text/calendar;charset=utf-8");
-    showToast("カレンダーファイルをダウンロード");
+    Store.saveFile(ics, `workouts_${todayISO()}.ics`, "text/calendar;charset=utf-8").then(() => showToast("カレンダーファイルを書き出しました")).catch(() => {});
   };
 
   const exportJson = () => {
     if (!workouts.length) { showToast("記録がありません"); return; }
-    downloadFile(JSON.stringify(workouts, null, 2), `workouts_backup_${todayISO()}.json`, "application/json");
-    showToast("バックアップをダウンロード");
+    const json = JSON.stringify(Store.exportAll(), null, 2);
+    Store.saveFile(json, `workouts_backup_${todayISO()}.json`, "application/json")
+      .then(() => { onBackedUp(); showToast("バックアップを書き出しました"); })
+      .catch(() => showToast("書き出しをキャンセルしました"));
   };
 
-  const downloadFile = (content, filename, type) => {
-    const blob = new Blob([content], { type });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url; a.download = filename; a.click();
-    URL.revokeObjectURL(url);
+  const exportCorrupt = () => {
+    Store.saveFile(JSON.stringify(corrupt, null, 2), `workouts_unreadable_${todayISO()}.json`, "application/json").catch(() => {});
   };
 
   const handleImport = (e) => {
@@ -520,10 +918,22 @@ function SyncView({ workouts, showToast, onImport }) {
 
   return (
     <div className="anim-in">
-      <div style={{ ...display, fontSize: 11, color: C.muted, letterSpacing: "0.2em", margin: "8px 0 16px" }}>EXPORT / 連携</div>
+      <BackupStatus meta={meta} persisted={persisted} count={workouts.length} onBackup={exportJson} sync={sync} />
+      <GistSyncCard sync={sync} setSync={setSync} showToast={showToast} onSyncData={onSyncData} />
+      {corrupt && (
+        <div style={{ background: C.surface, border: `1px solid ${C.danger}`, borderRadius: 14, padding: 18, marginBottom: 12 }}>
+          <div style={{ ...jp, fontSize: 15, fontWeight: 700, color: C.danger, marginBottom: 8 }}>読み込めなかったデータがあります</div>
+          <div style={{ ...jp, fontSize: 13, color: C.muted, lineHeight: 1.6, marginBottom: 12 }}>{new Date(corrupt.at).toLocaleString("ja-JP")} に読み込めなかった保存データを退避しています。書き出して保管してください。</div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button onClick={exportCorrupt} style={{ ...display, flex: 1, padding: 12, background: C.danger, color: C.bg, border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, letterSpacing: "0.1em", cursor: "pointer" }}>書き出す</button>
+            <button onClick={() => { if (confirm("退避データを削除しますか？（書き出し済みの場合のみ）")) onClearCorrupt(); }} style={{ ...display, padding: "12px 16px", background: "transparent", color: C.muted, border: `1px solid ${C.border}`, borderRadius: 10, fontSize: 13, fontWeight: 700, cursor: "pointer" }}>削除</button>
+          </div>
+        </div>
+      )}
+      <div style={{ ...display, fontSize: 11, color: C.muted, letterSpacing: "0.2em", margin: "20px 0 16px" }}>EXPORT / 連携</div>
       <SyncCard icon="N" title="Notion" desc="全記録を Markdown でクリップボードへコピー。Notionに貼り付けると見出し・箇条書きがそのまま反映されます。" action="Markdown をコピー" onClick={copyNotion} />
       <SyncCard icon="📅" title="Google カレンダー" desc=".ics ファイルをダウンロード。Googleカレンダー → 設定 → インポート から取り込むと、トレーニング日がイベントとして追加されます。" action="ICS をダウンロード" onClick={downloadIcs} />
-      <SyncCard icon="{ }" title="バックアップ (JSON)" desc="生データを JSON でエクスポート。機種変更や復元用に。" action="JSON をダウンロード" onClick={exportJson} />
+      <SyncCard icon="{ }" title="バックアップ (JSON)" desc="全データを JSON で書き出し。iPhone では「ファイルに保存」や iCloud Drive を選べます。機種変更や復元用に。" action="JSON を書き出す" onClick={exportJson} />
 
       <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 14, padding: 18, marginBottom: 12 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 10 }}>
@@ -536,6 +946,123 @@ function SyncView({ workouts, showToast, onImport }) {
           <input type="file" accept="application/json,.json" onChange={handleImport} style={{ display: "none" }} />
         </label>
       </div>
+
+      <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 14, padding: 18, marginBottom: 12 }}>
+        <div style={{ ...display, fontSize: 18, fontWeight: 700, marginBottom: 8 }}>自動スナップショット</div>
+        <div style={{ ...jp, fontSize: 13, color: C.muted, lineHeight: 1.6, marginBottom: snaps.length ? 12 : 0 }}>保存・削除のたびに直前の状態を端末内に最大10件残しています。誤って削除したときはここから戻せます。</div>
+        {snaps.length === 0 ? (
+          <div style={{ ...jp, fontSize: 13, color: C.muted, marginTop: 10 }}>まだスナップショットはありません</div>
+        ) : snaps.map((sn) => (
+          <div key={sn.at} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 0", borderTop: `1px solid ${C.border}` }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ ...mono, fontSize: 12, color: C.text }}>{new Date(sn.at).toLocaleString("ja-JP")}</div>
+              <div style={{ ...jp, fontSize: 11, color: C.muted, marginTop: 2 }}>{sn.count}件 · {SNAP_REASON[sn.reason] || "保存前"}</div>
+            </div>
+            <button onClick={() => { if (confirm(`${new Date(sn.at).toLocaleString("ja-JP")} の状態（${sn.count}件）に戻しますか？\n現在の状態もスナップショットとして残ります。`)) onRestore(sn.at); }} style={{ ...display, padding: "8px 14px", background: "transparent", color: C.accent, border: `1px solid ${C.accent}66`, borderRadius: 8, fontSize: 12, fontWeight: 700, letterSpacing: "0.1em", cursor: "pointer", flexShrink: 0 }}>復元</button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const fmtAgo = (iso) => {
+  const sec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
+  if (sec < 60) return "たった今";
+  if (sec < 3600) return `${Math.floor(sec / 60)}分前`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}時間前`;
+  return `${Math.floor(sec / 86400)}日前`;
+};
+
+const TOKEN_URL = "https://github.com/settings/tokens/new?scopes=gist&description=" + encodeURIComponent("鍛錬 Training Log 同期");
+
+function GistSyncCard({ sync, setSync, showToast, onSyncData }) {
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const refresh = () => setSync(Store.sync.status());
+
+  const connect = () => {
+    setBusy(true);
+    Store.sync.connect(token)
+      .then(() => { setToken(""); onSyncData(); showToast("クラウド同期を開始しました"); })
+      .catch((e) => showToast(e.message || "接続に失敗しました"))
+      .finally(() => { setBusy(false); refresh(); });
+  };
+  const syncNow = () => {
+    setBusy(true);
+    Store.sync.now()
+      .then(() => { onSyncData(); showToast("同期しました"); })
+      .catch((e) => showToast(e.message || "同期に失敗しました"))
+      .finally(() => { setBusy(false); refresh(); });
+  };
+  const disconnect = () => {
+    if (!confirm("この端末のクラウド同期を解除しますか？\nGist 上のデータは削除されません。")) return;
+    Store.sync.disconnect(); refresh(); showToast("同期を解除しました");
+  };
+
+  const btn = (primary) => ({ ...display, flex: 1, padding: 12, background: primary ? C.accent : "transparent", color: primary ? C.bg : C.text, border: primary ? "none" : `1px solid ${C.border}`, borderRadius: 10, fontSize: 13, fontWeight: 700, letterSpacing: "0.1em", cursor: busy ? "wait" : "pointer", opacity: busy ? 0.6 : 1 });
+
+  return (
+    <div style={{ background: C.surface, border: `1px solid ${sync.configured && sync.lastError && sync.lastErrorCode !== "network" ? C.danger : C.border}`, borderRadius: 14, padding: 18, marginBottom: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 10 }}>
+        <div style={{ ...num, width: 40, height: 40, borderRadius: 10, background: C.bg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 18, color: C.accent }}>⇅</div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ ...display, fontSize: 18, fontWeight: 700 }}>クラウド同期</div>
+          <div style={{ ...jp, fontSize: 11, color: C.muted }}>GitHub Gist（非公開）</div>
+        </div>
+      </div>
+      {!sync.configured ? (
+        <>
+          <div style={{ ...jp, fontSize: 13, color: C.muted, lineHeight: 1.7, marginBottom: 12 }}>
+            記録を保存するたびに、あなたの GitHub の非公開 Gist へ自動でコピーします。ホーム画面のアイコンを削除したり機種変更したりしても、同じトークンを入れれば記録が戻ります。
+          </div>
+          <ol style={{ ...jp, fontSize: 12, color: C.muted, lineHeight: 1.8, margin: "0 0 12px", paddingLeft: 18 }}>
+            <li><a href={TOKEN_URL} target="_blank" rel="noopener" style={{ color: C.accent }}>GitHub のトークン作成ページ</a>を開く（「gist」にチェック済み）</li>
+            <li>有効期限を選んで「Generate token」→ 表示されたトークンをコピー</li>
+            <li>下に貼り付けて「接続」</li>
+          </ol>
+          <input type="password" autoComplete="off" autoCapitalize="off" spellCheck={false} placeholder="ghp_… または github_pat_…" value={token} onChange={(e) => setToken(e.target.value)} style={{ ...inputStyle, ...mono, fontSize: 16 }} />
+          <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+            <button disabled={busy || !token.trim()} onClick={connect} style={{ ...btn(true), opacity: busy || !token.trim() ? 0.5 : 1 }}>{busy ? "接続中…" : "接続"}</button>
+          </div>
+          <div style={{ ...jp, fontSize: 11, color: C.muted, lineHeight: 1.6, marginTop: 10 }}>トークンはこの端末の中だけに保存されます。権限は Gist のみで、リポジトリには触れません。</div>
+        </>
+      ) : (
+        <>
+          <div style={{ ...jp, fontSize: 13, lineHeight: 1.8 }}>
+            <div>アカウント：<b>{sync.login || "—"}</b></div>
+            <div>最終同期：<b>{sync.syncing || busy ? "同期中…" : sync.lastSyncAt ? `${new Date(sync.lastSyncAt).toLocaleString("ja-JP")}（${fmtAgo(sync.lastSyncAt)}）` : "未同期"}</b></div>
+            {sync.dirty && !sync.syncing && <div style={{ color: C.muted }}>未送信の変更があります</div>}
+            {sync.lastError && <div style={{ color: sync.lastErrorCode === "network" ? C.muted : C.danger }}>{sync.lastError}{sync.lastErrorCode === "auth" ? "。トークンを作り直して再接続してください" : ""}</div>}
+          </div>
+          {Store.sync.gistUrl() && <a href={Store.sync.gistUrl()} target="_blank" rel="noopener" style={{ ...jp, display: "inline-block", fontSize: 12, color: C.accent, marginTop: 6 }}>Gist を開く（変更履歴から過去の状態も確認できます）</a>}
+          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <button disabled={busy} onClick={syncNow} style={btn(true)}>今すぐ同期</button>
+            <button disabled={busy} onClick={disconnect} style={{ ...btn(false), flex: "0 0 auto", padding: "12px 16px" }}>解除</button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+const SNAP_REASON = { sync: "同期で取り込む前",  add: "記録追加の前", delete: "削除の前", import: "インポートの前", "before-restore": "復元の前" };
+
+function BackupStatus({ meta, persisted, count, onBackup, sync }) {
+  const age = daysSince(meta.lastBackupAt);
+  const syncOk = sync.configured && !sync.lastError && sync.lastSyncAt && daysSince(sync.lastSyncAt) < BACKUP_REMIND_DAYS;
+  const stale = count > 0 && !syncOk && (age === null || age >= BACKUP_REMIND_DAYS);
+  return (
+    <div style={{ background: C.surface, border: `1px solid ${stale ? C.accent + "88" : C.border}`, borderRadius: 14, padding: 18, marginTop: 8, marginBottom: 12 }}>
+      <div style={{ ...display, fontSize: 11, color: C.muted, letterSpacing: "0.2em", marginBottom: 10 }}>DATA SAFETY</div>
+      <div style={{ ...jp, fontSize: 14, lineHeight: 1.8 }}>
+        <div>保存件数：<b>{count}</b>件</div>
+        <div>最終バックアップ：<b style={{ color: stale && !meta.lastBackupAt ? C.accent : C.text }}>{meta.lastBackupAt ? `${new Date(meta.lastBackupAt).toLocaleDateString("ja-JP")}（${age === 0 ? "今日" : age + "日前"}）` : "未実施"}</b></div>
+        <div>クラウド同期：<b style={{ color: sync.configured ? (sync.lastError ? C.danger : C.accent) : C.muted }}>{sync.configured ? (sync.lastError ? "エラー" : sync.lastSyncAt ? `有効（${fmtAgo(sync.lastSyncAt)}）` : "有効") : "未設定"}</b></div>
+        <div>端末内の保護：<b>{persisted === true ? "有効" : persisted === false ? "ブラウザ任せ" : "不明"}</b></div>
+      </div>
+      <div style={{ ...jp, fontSize: 12, color: C.muted, lineHeight: 1.6, marginTop: 8 }}>{syncOk ? "記録はこの端末と GitHub Gist の両方に保存されています。アイコンを削除しても、同じトークンで接続すれば復元できます。" : "データはこの端末の中だけに保存されています。ホーム画面のアイコンを削除したり、Safari のサイトデータを消したりすると記録も消えるため、下の「クラウド同期」を設定するか、定期的に書き出してください。"}</div>
+      <button onClick={onBackup} style={{ ...display, width: "100%", padding: 12, marginTop: 12, background: C.accent, color: C.bg, border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, letterSpacing: "0.15em", cursor: "pointer" }}>今すぐバックアップ</button>
     </div>
   );
 }
@@ -565,7 +1092,7 @@ function TabBar({ tab, setTab }) {
       {tabs.map((t) => {
         const active = tab === t.id;
         return (
-          <button key={t.id} onClick={() => setTab(t.id)} style={{ background: "transparent", border: "none", color: active ? C.accent : C.muted, padding: "6px 10px", cursor: "pointer", textAlign: "center", flex: 1 }}>
+          <button key={t.id} onClick={() => setTab(t.id)} style={{ background: "transparent", border: "none", color: active ? C.accent : C.muted, padding: "6px 4px", cursor: "pointer", textAlign: "center", flex: 1, minWidth: 0 }}>
             <div style={{ ...display, fontSize: 10, letterSpacing: "0.2em", fontWeight: 700 }}>{t.code}</div>
             <div style={{ ...jp, fontSize: 12, fontWeight: 500, marginTop: 2 }}>{t.label}</div>
           </button>
@@ -581,9 +1108,9 @@ function Label({ children, style }) {
 
 function Stat({ label, value, suffix }) {
   return (
-    <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 14 }}>
-      <div style={{ ...display, fontSize: 9, color: C.muted, letterSpacing: "0.2em" }}>{label}</div>
-      <div style={{ ...num, fontSize: 26, color: C.text, lineHeight: 1.1, marginTop: 6 }}>
+    <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 12, minWidth: 0, overflow: "hidden" }}>
+      <div style={{ ...display, fontSize: 9, color: C.muted, letterSpacing: "0.2em", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{label}</div>
+      <div style={{ ...num, fontSize: "clamp(16px, 5.5vw, 26px)", color: C.text, lineHeight: 1.15, marginTop: 6, overflowWrap: "anywhere" }}>
         {value}
         {suffix && <span style={{ ...display, fontSize: 12, color: C.muted, marginLeft: 4, fontWeight: 500 }}>{suffix}</span>}
       </div>
@@ -591,11 +1118,21 @@ function Stat({ label, value, suffix }) {
   );
 }
 
-const inputStyle = { fontFamily: "'Noto Sans JP', -apple-system, sans-serif", width: "100%", padding: "12px 14px", background: C.surface, border: `1px solid ${C.border}`, color: C.text, borderRadius: 10, fontSize: 15, outline: "none", boxSizing: "border-box" };
-const cellStyle = { fontFamily: "'Archivo Black', Impact, sans-serif", width: "100%", padding: "10px 12px", background: C.bg, border: `1px solid ${C.border}`, color: C.text, borderRadius: 8, fontSize: 17, outline: "none", textAlign: "center", boxSizing: "border-box" };
+const inputStyle = { fontFamily: "'Noto Sans JP', -apple-system, sans-serif", width: "100%", padding: "12px 14px", background: C.surface, border: `1px solid ${C.border}`, color: C.text, borderRadius: 10, fontSize: 16, outline: "none", boxSizing: "border-box" };
+const cellStyle = { fontFamily: "'Archivo Black', Impact, sans-serif", width: "100%", padding: "10px 6px", background: C.bg, border: `1px solid ${C.border}`, color: C.text, borderRadius: 8, fontSize: 17, outline: "none", textAlign: "center", boxSizing: "border-box" };
 const iconBtn = { background: "transparent", border: `1px solid ${C.border}`, color: C.muted, width: 32, height: 32, borderRadius: 8, fontSize: 16, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 };
 
-ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+class ErrorBoundary extends React.Component {
+  constructor(p) { super(p); this.state = { failed: false }; }
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch(err) {
+    console.error(err);
+    setTimeout(() => { window.__kintoreMounted = false; window.__kintoreFallback(String(err && err.message)); }, 0);
+  }
+  render() { return this.state.failed ? null : this.props.children; }
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<ErrorBoundary><App /></ErrorBoundary>);
 </script>
 </body>
 </html>
