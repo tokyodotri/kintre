@@ -116,6 +116,8 @@
       if (get(KEY) !== json) throw e;
     }
     if (get(KEY) !== json) throw new Error("verify failed");
+    trackDeletes(cur, next);
+    if (reason !== "sync") Sync.markDirty();
     return next;
   }
 
@@ -159,7 +161,163 @@
     return navigator.storage.persisted().then(function (p) { return p || navigator.storage.persist(); }).catch(function () { return null; });
   }
 
+
+  // ---------- GitHub Gist 自動同期 ----------
+  var SYNC_KEY = "kintore:sync";        // { token, gistId, login, lastSyncAt, lastRemoteAt, lastError, dirty, deleted: [] }
+  var GIST_FILE = "kintore-workouts.json";
+  var API = "https://api.github.com";
+  var MAX_TOMBSTONES = 5000;
+
+  function syncCfg() { var c = parse(get(SYNC_KEY)); return c && typeof c === "object" ? c : {}; }
+  function setSyncCfg(patch) { var c = Object.assign(syncCfg(), patch); try { set(SYNC_KEY, JSON.stringify(c)); } catch (e) {} return c; }
+
+  // 削除した記録の ID を控える（他端末との統合で復活させないため）
+  function trackDeletes(prev, next) {
+    var nextIds = {}; next.forEach(function (w) { nextIds[w.id] = 1; });
+    var c = syncCfg(); var del = Array.isArray(c.deleted) ? c.deleted : [];
+    var changed = false;
+    prev.forEach(function (w) { if (!nextIds[w.id] && del.indexOf(w.id) < 0) { del.push(w.id); changed = true; } });
+    var kept = del.filter(function (id) { return !nextIds[id]; }); // 復元で戻った ID は外す
+    if (kept.length !== del.length) changed = true;
+    if (changed) setSyncCfg({ deleted: kept.slice(-MAX_TOMBSTONES) });
+  }
+
+  var listeners = [];
+  function emit(type) { listeners.forEach(function (fn) { try { fn(type); } catch (e) {} }); }
+
+  function gh(path, token, opts) {
+    opts = opts || {};
+    return fetch(API + path, {
+      method: opts.method || "GET",
+      cache: "no-store",
+      headers: Object.assign({ "Accept": "application/vnd.github+json", "Authorization": "Bearer " + token, "X-GitHub-Api-Version": "2022-11-28" }, opts.body ? { "Content-Type": "application/json" } : {}),
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    }).then(function (res) {
+      if (res.status === 401) throw syncError("auth", "トークンが無効か期限切れです");
+      if (res.status === 403 || res.status === 429) throw syncError("limit", "GitHub に拒否されました（権限不足または回数制限）");
+      if (res.status === 404) throw syncError("notfound", "Gist が見つかりません");
+      if (!res.ok) throw syncError("http", "GitHub エラー (" + res.status + ")");
+      return res.status === 204 ? null : res.json();
+    }, function () { throw syncError("network", "オフラインのため同期待ち"); });
+  }
+  function syncError(code, msg) { var e = new Error(msg); e.code = code; return e; }
+
+  function readGistFile(gist) {
+    var f = gist && gist.files && gist.files[GIST_FILE];
+    if (!f) return Promise.resolve(null);
+    var p = f.truncated ? fetch(f.raw_url, { cache: "no-store" }).then(function (r) { return r.text(); }) : Promise.resolve(f.content);
+    return p.then(function (text) {
+      var d = parse(text);
+      if (Array.isArray(d)) return { workouts: d, deleted: [], updatedAt: null };
+      if (d && Array.isArray(d.workouts)) return { workouts: d.workouts, deleted: Array.isArray(d.deleted) ? d.deleted : [], updatedAt: d.updatedAt || null };
+      throw syncError("format", "Gist の内容を読み込めません");
+    });
+  }
+
+  function findGist(token) {
+    var page = 1;
+    function next() {
+      return gh("/gists?per_page=100&page=" + page, token).then(function (list) {
+        var hit = (list || []).find(function (g) { return g.files && g.files[GIST_FILE]; });
+        if (hit) return hit.id;
+        if (!list || list.length < 100 || page >= 10) return null;
+        page++; return next();
+      });
+    }
+    return next();
+  }
+
+  function payload(workouts, deleted) {
+    return JSON.stringify({ app: "kintore", format: 1, updatedAt: new Date().toISOString(), workouts: workouts, deleted: deleted });
+  }
+
+  // ローカルとリモートを ID 単位で統合（どちらかで削除済みの ID は除外）
+  function mergeData(local, remote, localDeleted) {
+    var deleted = {}; (localDeleted || []).concat(remote.deleted || []).forEach(function (id) { deleted[String(id)] = 1; });
+    var map = {}; var order = [];
+    normalize(remote.workouts).concat(local).forEach(function (w) { if (!map[w.id]) order.push(w.id); map[w.id] = w; }); // 同じ ID はローカル優先
+    var merged = order.filter(function (id) { return !deleted[id]; }).map(function (id) { return map[id]; });
+    return { workouts: sortDesc(merged), deleted: Object.keys(deleted).slice(-MAX_TOMBSTONES) };
+  }
+
+  var inFlight = null, again = false, timer = null;
+
+  function runSync() {
+    var c = syncCfg();
+    if (!c.token) return Promise.resolve({ skipped: true });
+    if (inFlight) { again = true; return inFlight; }
+    emit("sync-start");
+    var token = c.token;
+    var gistIdP = c.gistId ? Promise.resolve(c.gistId) : findGist(token);
+    inFlight = gistIdP.then(function (gistId) {
+      var getRemote = gistId
+        ? gh("/gists/" + gistId, token).then(readGistFile).catch(function (e) { if (e.code === "notfound") { setSyncCfg({ gistId: null }); return { missing: true }; } throw e; })
+        : Promise.resolve({ missing: true });
+      return getRemote.then(function (remote) {
+        var cfg = syncCfg();
+        var local = load().data;
+        var gid = remote && remote.missing ? null : gistId;
+        var merged = remote && !remote.missing ? mergeData(local, remote, cfg.deleted) : { workouts: local, deleted: cfg.deleted || [] };
+        var localChanged = JSON.stringify(merged.workouts) !== JSON.stringify(local);
+        if (localChanged) { update(function () { return merged.workouts; }, "sync"); emit("data"); }
+        setSyncCfg({ deleted: merged.deleted });
+        var remoteSame = remote && !remote.missing && JSON.stringify(sortDesc(normalize(remote.workouts))) === JSON.stringify(merged.workouts)
+          && JSON.stringify((remote.deleted || []).slice().sort()) === JSON.stringify(merged.deleted.slice().sort());
+        if (remoteSame) return { gistId: gid, updatedAt: remote.updatedAt };
+        var content = payload(merged.workouts, merged.deleted);
+        var files = {}; files[GIST_FILE] = { content: content };
+        var req = gid
+          ? gh("/gists/" + gid, token, { method: "PATCH", body: { files: files } })
+          : gh("/gists", token, { method: "POST", body: { description: "鍛錬 Training Log（自動同期データ・削除しないでください）", public: false, files: files } });
+        return req.then(function (g) { return { gistId: g.id, updatedAt: JSON.parse(content).updatedAt, pushed: true }; });
+      });
+    }).then(function (res) {
+      setSyncCfg({ gistId: res.gistId || syncCfg().gistId, lastSyncAt: new Date().toISOString(), lastError: null, dirty: false });
+      return res;
+    }, function (e) {
+      setSyncCfg({ lastError: e.message, lastErrorCode: e.code || "unknown", lastErrorAt: new Date().toISOString() });
+      throw e;
+    }).finally(function () {
+      inFlight = null; emit("sync-end");
+      if (again) { again = false; schedule(500); }
+    });
+    return inFlight;
+  }
+
+  function schedule(ms) {
+    if (!syncCfg().token) return;
+    clearTimeout(timer);
+    timer = setTimeout(function () { runSync().catch(function () {}); }, ms == null ? 1500 : ms);
+  }
+
+  var Sync = {
+    configured: function () { return !!syncCfg().token; },
+    status: function () { var c = syncCfg(); return { configured: !!c.token, login: c.login || null, gistId: c.gistId || null, lastSyncAt: c.lastSyncAt || null, lastError: c.lastError || null, lastErrorCode: c.lastErrorCode || null, dirty: !!c.dirty, syncing: !!inFlight }; },
+    markDirty: function () { if (!syncCfg().token) return; setSyncCfg({ dirty: true }); emit("dirty"); schedule(); },
+    // トークンを検証して接続。既存の Gist があれば取り込み、なければ作成する
+    connect: function (token) {
+      token = String(token || "").trim();
+      if (!token) return Promise.reject(syncError("input", "トークンを入力してください"));
+      return gh("/user", token).then(function (u) {
+        return findGist(token).then(function (gistId) {
+          setSyncCfg({ token: token, login: u.login, gistId: gistId, lastError: null, dirty: true });
+          return runSync();
+        });
+      });
+    },
+    disconnect: function () { var c = syncCfg(); try { localStorage.removeItem(SYNC_KEY); } catch (e) {} if (c.deleted) setSyncCfg({ deleted: c.deleted }); emit("sync-end"); },
+    now: function () { return runSync(); },
+    subscribe: function (fn) { listeners.push(fn); return function () { listeners = listeners.filter(function (f) { return f !== fn; }); }; },
+    gistUrl: function () { var c = syncCfg(); return c.gistId ? "https://gist.github.com/" + (c.login ? c.login + "/" : "") + c.gistId : null; },
+    _merge: mergeData,
+  };
+
+  // 起動時・アプリに戻ったとき・オンライン復帰時に同期
+  window.addEventListener("online", function () { schedule(300); });
+  document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") schedule(300); });
+
   window.KintoreStore = {
+    sync: Sync,
     KEY: KEY, load: load, update: update, snapshots: snapshots, restoreSnapshot: restoreSnapshot,
     meta: meta, setMeta: setMeta, exportAll: exportAll, saveFile: saveFile, requestPersist: requestPersist,
     corrupt: function () { return parse(get(CORRUPT_KEY)) || null; },
@@ -253,6 +411,7 @@ function App() {
   const [meta, setMetaState] = useState(Store.meta());
   const [persisted, setPersisted] = useState(null);
   const [corrupt, setCorrupt] = useState(Store.corrupt());
+  const [sync, setSync] = useState(Store.sync.status());
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(null), 2800); };
 
@@ -268,7 +427,13 @@ function App() {
     // 他のタブ・ウィンドウでの変更を反映（古い状態で上書きしないため）
     const onStorage = (e) => { if (e.key === Store.KEY || e.key === null) setWorkouts(Store.load().data); };
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    // クラウド同期：他端末の変更を取り込んだら画面に反映
+    const unsub = Store.sync.subscribe((type) => {
+      if (type === "data") setWorkouts(Store.load().data);
+      setSync(Store.sync.status());
+    });
+    if (Store.sync.configured()) Store.sync.now().catch(() => {});
+    return () => { window.removeEventListener("storage", onStorage); unsub(); };
   }, []);
 
   // 常にストレージの最新内容に対して変更を適用する
@@ -311,13 +476,23 @@ function App() {
   };
 
   const backupAge = daysSince(meta.lastBackupAt);
-  const needBackup = loaded && workouts.length > 0 && (backupAge === null || backupAge >= BACKUP_REMIND_DAYS);
+  const syncAge = daysSince(sync.lastSyncAt);
+  const syncHealthy = sync.configured && !sync.lastError && syncAge !== null && syncAge < BACKUP_REMIND_DAYS;
+  const needBackup = loaded && workouts.length > 0 && !syncHealthy && (backupAge === null || backupAge >= BACKUP_REMIND_DAYS);
+  const syncBroken = loaded && sync.configured && sync.lastError && sync.lastErrorCode !== "network";
 
   return (
     <div style={{ ...jp, background: C.bg, color: C.text, minHeight: "100vh", paddingBottom: 96, paddingTop: "env(safe-area-inset-top)" }}>
       <GlobalStyles />
       <Header workouts={workouts} />
       <main style={{ padding: "0 20px", maxWidth: 560, margin: "0 auto" }}>
+        {syncBroken && tab !== "sync" && (
+          <button onClick={() => setTab("sync")} style={{ ...jp, width: "100%", display: "flex", alignItems: "center", gap: 10, textAlign: "left", padding: "10px 14px", marginBottom: 8, background: `${C.danger}14`, border: `1px solid ${C.danger}66`, color: C.text, borderRadius: 10, fontSize: 13, cursor: "pointer" }}>
+            <span style={{ color: C.danger, fontWeight: 700, flexShrink: 0 }}>!</span>
+            <span style={{ flex: 1, minWidth: 0 }}>クラウド同期が止まっています：{sync.lastError}</span>
+            <span style={{ color: C.muted }}>›</span>
+          </button>
+        )}
         {needBackup && tab !== "sync" && (
           <button onClick={() => setTab("sync")} style={{ ...jp, width: "100%", display: "flex", alignItems: "center", gap: 10, textAlign: "left", padding: "10px 14px", marginBottom: 8, background: `${C.accent}14`, border: `1px solid ${C.accent}55`, color: C.text, borderRadius: 10, fontSize: 13, cursor: "pointer" }}>
             <span style={{ color: C.accent, fontWeight: 700, flexShrink: 0 }}>!</span>
@@ -330,7 +505,7 @@ function App() {
         ) : tab === "record" ? <RecordView onSave={addWorkout} showToast={showToast} />
           : tab === "history" ? <HistoryView workouts={workouts} onDelete={removeWorkout} />
           : tab === "progress" ? <ProgressView workouts={workouts} />
-          : <SyncView workouts={workouts} showToast={showToast} onImport={importJson} onBackedUp={markBackedUp} meta={meta} persisted={persisted} onRestore={restoreSnapshot} corrupt={corrupt} onClearCorrupt={() => { Store.clearCorrupt(); setCorrupt(null); }} />}
+          : <SyncView workouts={workouts} showToast={showToast} onImport={importJson} onBackedUp={markBackedUp} meta={meta} persisted={persisted} onRestore={restoreSnapshot} corrupt={corrupt} onClearCorrupt={() => { Store.clearCorrupt(); setCorrupt(null); }} sync={sync} setSync={setSync} onSyncData={() => setWorkouts(Store.load().data)} />}
       </main>
       <TabBar tab={tab} setTab={setTab} />
       {toast && (
@@ -676,7 +851,7 @@ function ProgressView({ workouts }) {
   );
 }
 
-function SyncView({ workouts, showToast, onImport, onBackedUp, meta, persisted, onRestore, corrupt, onClearCorrupt }) {
+function SyncView({ workouts, showToast, onImport, onBackedUp, meta, persisted, onRestore, corrupt, onClearCorrupt, sync, setSync, onSyncData }) {
   const [snaps, setSnaps] = useState(() => Store.snapshots().slice().reverse());
   useEffect(() => { setSnaps(Store.snapshots().slice().reverse()); }, [workouts]);
   const buildNotionMd = () => {
@@ -743,7 +918,8 @@ function SyncView({ workouts, showToast, onImport, onBackedUp, meta, persisted, 
 
   return (
     <div className="anim-in">
-      <BackupStatus meta={meta} persisted={persisted} count={workouts.length} onBackup={exportJson} />
+      <BackupStatus meta={meta} persisted={persisted} count={workouts.length} onBackup={exportJson} sync={sync} />
+      <GistSyncCard sync={sync} setSync={setSync} showToast={showToast} onSyncData={onSyncData} />
       {corrupt && (
         <div style={{ background: C.surface, border: `1px solid ${C.danger}`, borderRadius: 14, padding: 18, marginBottom: 12 }}>
           <div style={{ ...jp, fontSize: 15, fontWeight: 700, color: C.danger, marginBottom: 8 }}>読み込めなかったデータがあります</div>
@@ -790,20 +966,102 @@ function SyncView({ workouts, showToast, onImport, onBackedUp, meta, persisted, 
   );
 }
 
-const SNAP_REASON = { add: "記録追加の前", delete: "削除の前", import: "インポートの前", "before-restore": "復元の前" };
+const fmtAgo = (iso) => {
+  const sec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
+  if (sec < 60) return "たった今";
+  if (sec < 3600) return `${Math.floor(sec / 60)}分前`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}時間前`;
+  return `${Math.floor(sec / 86400)}日前`;
+};
 
-function BackupStatus({ meta, persisted, count, onBackup }) {
+const TOKEN_URL = "https://github.com/settings/tokens/new?scopes=gist&description=" + encodeURIComponent("鍛錬 Training Log 同期");
+
+function GistSyncCard({ sync, setSync, showToast, onSyncData }) {
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const refresh = () => setSync(Store.sync.status());
+
+  const connect = () => {
+    setBusy(true);
+    Store.sync.connect(token)
+      .then(() => { setToken(""); onSyncData(); showToast("クラウド同期を開始しました"); })
+      .catch((e) => showToast(e.message || "接続に失敗しました"))
+      .finally(() => { setBusy(false); refresh(); });
+  };
+  const syncNow = () => {
+    setBusy(true);
+    Store.sync.now()
+      .then(() => { onSyncData(); showToast("同期しました"); })
+      .catch((e) => showToast(e.message || "同期に失敗しました"))
+      .finally(() => { setBusy(false); refresh(); });
+  };
+  const disconnect = () => {
+    if (!confirm("この端末のクラウド同期を解除しますか？\nGist 上のデータは削除されません。")) return;
+    Store.sync.disconnect(); refresh(); showToast("同期を解除しました");
+  };
+
+  const btn = (primary) => ({ ...display, flex: 1, padding: 12, background: primary ? C.accent : "transparent", color: primary ? C.bg : C.text, border: primary ? "none" : `1px solid ${C.border}`, borderRadius: 10, fontSize: 13, fontWeight: 700, letterSpacing: "0.1em", cursor: busy ? "wait" : "pointer", opacity: busy ? 0.6 : 1 });
+
+  return (
+    <div style={{ background: C.surface, border: `1px solid ${sync.configured && sync.lastError && sync.lastErrorCode !== "network" ? C.danger : C.border}`, borderRadius: 14, padding: 18, marginBottom: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 10 }}>
+        <div style={{ ...num, width: 40, height: 40, borderRadius: 10, background: C.bg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 18, color: C.accent }}>⇅</div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ ...display, fontSize: 18, fontWeight: 700 }}>クラウド同期</div>
+          <div style={{ ...jp, fontSize: 11, color: C.muted }}>GitHub Gist（非公開）</div>
+        </div>
+      </div>
+      {!sync.configured ? (
+        <>
+          <div style={{ ...jp, fontSize: 13, color: C.muted, lineHeight: 1.7, marginBottom: 12 }}>
+            記録を保存するたびに、あなたの GitHub の非公開 Gist へ自動でコピーします。ホーム画面のアイコンを削除したり機種変更したりしても、同じトークンを入れれば記録が戻ります。
+          </div>
+          <ol style={{ ...jp, fontSize: 12, color: C.muted, lineHeight: 1.8, margin: "0 0 12px", paddingLeft: 18 }}>
+            <li><a href={TOKEN_URL} target="_blank" rel="noopener" style={{ color: C.accent }}>GitHub のトークン作成ページ</a>を開く（「gist」にチェック済み）</li>
+            <li>有効期限を選んで「Generate token」→ 表示されたトークンをコピー</li>
+            <li>下に貼り付けて「接続」</li>
+          </ol>
+          <input type="password" autoComplete="off" autoCapitalize="off" spellCheck={false} placeholder="ghp_… または github_pat_…" value={token} onChange={(e) => setToken(e.target.value)} style={{ ...inputStyle, ...mono, fontSize: 16 }} />
+          <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+            <button disabled={busy || !token.trim()} onClick={connect} style={{ ...btn(true), opacity: busy || !token.trim() ? 0.5 : 1 }}>{busy ? "接続中…" : "接続"}</button>
+          </div>
+          <div style={{ ...jp, fontSize: 11, color: C.muted, lineHeight: 1.6, marginTop: 10 }}>トークンはこの端末の中だけに保存されます。権限は Gist のみで、リポジトリには触れません。</div>
+        </>
+      ) : (
+        <>
+          <div style={{ ...jp, fontSize: 13, lineHeight: 1.8 }}>
+            <div>アカウント：<b>{sync.login || "—"}</b></div>
+            <div>最終同期：<b>{sync.syncing || busy ? "同期中…" : sync.lastSyncAt ? `${new Date(sync.lastSyncAt).toLocaleString("ja-JP")}（${fmtAgo(sync.lastSyncAt)}）` : "未同期"}</b></div>
+            {sync.dirty && !sync.syncing && <div style={{ color: C.muted }}>未送信の変更があります</div>}
+            {sync.lastError && <div style={{ color: sync.lastErrorCode === "network" ? C.muted : C.danger }}>{sync.lastError}{sync.lastErrorCode === "auth" ? "。トークンを作り直して再接続してください" : ""}</div>}
+          </div>
+          {Store.sync.gistUrl() && <a href={Store.sync.gistUrl()} target="_blank" rel="noopener" style={{ ...jp, display: "inline-block", fontSize: 12, color: C.accent, marginTop: 6 }}>Gist を開く（変更履歴から過去の状態も確認できます）</a>}
+          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <button disabled={busy} onClick={syncNow} style={btn(true)}>今すぐ同期</button>
+            <button disabled={busy} onClick={disconnect} style={{ ...btn(false), flex: "0 0 auto", padding: "12px 16px" }}>解除</button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+const SNAP_REASON = { sync: "同期で取り込む前",  add: "記録追加の前", delete: "削除の前", import: "インポートの前", "before-restore": "復元の前" };
+
+function BackupStatus({ meta, persisted, count, onBackup, sync }) {
   const age = daysSince(meta.lastBackupAt);
-  const stale = count > 0 && (age === null || age >= BACKUP_REMIND_DAYS);
+  const syncOk = sync.configured && !sync.lastError && sync.lastSyncAt && daysSince(sync.lastSyncAt) < BACKUP_REMIND_DAYS;
+  const stale = count > 0 && !syncOk && (age === null || age >= BACKUP_REMIND_DAYS);
   return (
     <div style={{ background: C.surface, border: `1px solid ${stale ? C.accent + "88" : C.border}`, borderRadius: 14, padding: 18, marginTop: 8, marginBottom: 12 }}>
       <div style={{ ...display, fontSize: 11, color: C.muted, letterSpacing: "0.2em", marginBottom: 10 }}>DATA SAFETY</div>
       <div style={{ ...jp, fontSize: 14, lineHeight: 1.8 }}>
         <div>保存件数：<b>{count}</b>件</div>
-        <div>最終バックアップ：<b style={{ color: stale ? C.accent : C.text }}>{meta.lastBackupAt ? `${new Date(meta.lastBackupAt).toLocaleDateString("ja-JP")}（${age === 0 ? "今日" : age + "日前"}）` : "未実施"}</b></div>
+        <div>最終バックアップ：<b style={{ color: stale && !meta.lastBackupAt ? C.accent : C.text }}>{meta.lastBackupAt ? `${new Date(meta.lastBackupAt).toLocaleDateString("ja-JP")}（${age === 0 ? "今日" : age + "日前"}）` : "未実施"}</b></div>
+        <div>クラウド同期：<b style={{ color: sync.configured ? (sync.lastError ? C.danger : C.accent) : C.muted }}>{sync.configured ? (sync.lastError ? "エラー" : sync.lastSyncAt ? `有効（${fmtAgo(sync.lastSyncAt)}）` : "有効") : "未設定"}</b></div>
         <div>端末内の保護：<b>{persisted === true ? "有効" : persisted === false ? "ブラウザ任せ" : "不明"}</b></div>
       </div>
-      <div style={{ ...jp, fontSize: 12, color: C.muted, lineHeight: 1.6, marginTop: 8 }}>データはこの端末の中だけに保存されています。ホーム画面のアイコンを削除したり、Safari のサイトデータを消したりすると記録も消えるため、定期的に書き出してください。</div>
+      <div style={{ ...jp, fontSize: 12, color: C.muted, lineHeight: 1.6, marginTop: 8 }}>{syncOk ? "記録はこの端末と GitHub Gist の両方に保存されています。アイコンを削除しても、同じトークンで接続すれば復元できます。" : "データはこの端末の中だけに保存されています。ホーム画面のアイコンを削除したり、Safari のサイトデータを消したりすると記録も消えるため、下の「クラウド同期」を設定するか、定期的に書き出してください。"}</div>
       <button onClick={onBackup} style={{ ...display, width: "100%", padding: 12, marginTop: 12, background: C.accent, color: C.bg, border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, letterSpacing: "0.15em", cursor: "pointer" }}>今すぐバックアップ</button>
     </div>
   );
